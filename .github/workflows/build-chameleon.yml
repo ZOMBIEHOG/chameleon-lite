@@ -1,0 +1,636 @@
+name: Build Chameleon Lite APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Generate Android project
+        run: |
+          mkdir -p app/src/main/java/com/example/chameleonlite
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ChameleonLite"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.chameleonlite"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.chameleonlite"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.activity:activity-ktx:1.9.0")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" tools:targetApi="s" android:usesPermissionFlags="neverForLocation" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+              <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+
+              <application
+                  android:label="Chameleon Lite"
+                  android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/chameleonlite/ChameleonProtocol.kt <<'EOF'
+          package com.example.chameleonlite
+
+          import java.io.ByteArrayOutputStream
+
+          object Cmd {
+              const val GET_APP_VERSION = 1000
+              const val CHANGE_DEVICE_MODE = 1001
+              const val GET_DEVICE_MODE = 1002
+              const val SET_ACTIVE_SLOT = 1003
+              const val GET_DEVICE_CHIP_ID = 1011
+              const val GET_GIT_VERSION = 1017
+              const val GET_ACTIVE_SLOT = 1018
+              const val GET_SLOT_INFO = 1019
+              const val GET_ENABLED_SLOTS = 1023
+              const val GET_DEVICE_MODEL = 1033
+              const val GET_BATTERY_INFO_EX = 1041
+
+              const val HF14A_SCAN = 2000
+              const val MF1_READ_ONE_BLOCK = 2008
+              const val MF1_WRITE_ONE_BLOCK = 2009
+              const val MF1_CHECK_KEYS_OF_SECTORS = 2012
+
+              const val EM410X_SCAN = 3000
+
+              const val MF1_READ_EMU_BLOCK_DATA = 4008
+              const val MF1_WRITE_EMU_BLOCK_DATA = 4000
+          }
+
+          data class ChamFrame(val cmd: Int, val status: Int, val data: ByteArray)
+
+          /** Wire format per RfidResearchGroup/ChameleonUltra wiki "protocol" page. */
+          object FrameCodec {
+              private const val SOF = 0x11
+
+              private fun lrc(bytes: ByteArray): Byte {
+                  var sum = 0
+                  for (b in bytes) sum = (sum + (b.toInt() and 0xFF)) and 0xFF
+                  return ((0x100 - sum) and 0xFF).toByte()
+              }
+
+              fun encode(cmd: Int, data: ByteArray = ByteArray(0)): ByteArray {
+                  val sofByte = SOF.toByte()
+                  val lrc1 = lrc(byteArrayOf(sofByte))
+                  val head = byteArrayOf(
+                      (cmd shr 8).toByte(), (cmd and 0xFF).toByte(),
+                      0, 0,
+                      (data.size shr 8).toByte(), (data.size and 0xFF).toByte()
+                  )
+                  val lrc2 = lrc(head)
+                  val lrc3 = lrc(data)
+                  val out = ByteArrayOutputStream()
+                  out.write(sofByte.toInt()); out.write(lrc1.toInt())
+                  out.write(head); out.write(lrc2.toInt())
+                  out.write(data); out.write(lrc3.toInt())
+                  return out.toByteArray()
+              }
+          }
+
+          /** Streaming reassembler: BLE notifications arrive in MTU-sized chunks. */
+          class FrameParser {
+              private var buf = ByteArray(0)
+
+              fun feed(bytes: ByteArray): List<ChamFrame> {
+                  buf += bytes
+                  val out = mutableListOf<ChamFrame>()
+                  while (true) {
+                      val sofIdx = buf.indexOfFirst { (it.toInt() and 0xFF) == 0x11 }
+                      if (sofIdx < 0) { buf = ByteArray(0); break }
+                      if (sofIdx > 0) buf = buf.copyOfRange(sofIdx, buf.size)
+                      if (buf.size < 9) break // SOF|LRC1|CMD(2)|STATUS(2)|LEN(2)|LRC2 = 9 bytes
+                      val cmd = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
+                      val status = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
+                      val len = ((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)
+                      val total = 10 + len // header(9) + data(len) + LRC3(1)
+                      if (buf.size < total) break
+                      val data = if (len > 0) buf.copyOfRange(9, 9 + len) else ByteArray(0)
+                      out.add(ChamFrame(cmd, status, data))
+                      buf = buf.copyOfRange(total, buf.size)
+                  }
+                  return out
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/chameleonlite/ChameleonBleClient.kt <<'EOF'
+          package com.example.chameleonlite
+
+          import android.annotation.SuppressLint
+          import android.bluetooth.BluetoothDevice
+          import android.bluetooth.BluetoothGatt
+          import android.bluetooth.BluetoothGattCallback
+          import android.bluetooth.BluetoothGattCharacteristic
+          import android.bluetooth.BluetoothGattDescriptor
+          import android.bluetooth.BluetoothManager
+          import android.bluetooth.BluetoothProfile
+          import android.bluetooth.le.ScanCallback
+          import android.bluetooth.le.ScanResult
+          import android.content.Context
+          import kotlinx.coroutines.CompletableDeferred
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.sync.Mutex
+          import kotlinx.coroutines.sync.withLock
+          import kotlinx.coroutines.withTimeoutOrNull
+          import java.util.UUID
+
+          private val NUS_SERVICE = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+          private val NUS_RX = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E") // phone -> device
+          private val NUS_TX = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E") // device -> phone
+          private val CCCD = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
+
+          /** Minimal BLE transport for the Chameleon Ultra's Nordic UART command channel. */
+          class ChameleonBleClient(private val context: Context) {
+              private var gatt: BluetoothGatt? = null
+              private var rxChar: BluetoothGattCharacteristic? = null
+              private var txChar: BluetoothGattCharacteristic? = null
+              private val parser = FrameParser()
+              private val reqMutex = Mutex()
+              private var pending: CompletableDeferred<ChamFrame>? = null
+              private var mtu = 23
+
+              var onStatus: (String) -> Unit = {}
+
+              @SuppressLint("MissingPermission")
+              suspend fun scanAndConnect(timeoutMs: Long = 10000): Boolean {
+                  val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                  val scanner = adapter?.bluetoothLeScanner ?: return false
+                  val found = CompletableDeferred<BluetoothDevice?>()
+                  val cb = object : ScanCallback() {
+                      override fun onScanResult(callbackType: Int, result: ScanResult) {
+                          val name = result.device.name ?: result.scanRecord?.deviceName
+                          if (name != null && name.contains("Chameleon", ignoreCase = true) && !found.isCompleted) {
+                              found.complete(result.device)
+                          }
+                      }
+                  }
+                  onStatus("掃描中…")
+                  scanner.startScan(cb)
+                  val device = withTimeoutOrNull(timeoutMs) { found.await() }
+                  scanner.stopScan(cb)
+                  if (device == null) { onStatus("找不到 Chameleon 裝置"); return false }
+                  onStatus("連線中…")
+                  return connectTo(device)
+              }
+
+              @SuppressLint("MissingPermission")
+              private suspend fun connectTo(device: BluetoothDevice): Boolean {
+                  val connected = CompletableDeferred<Boolean>()
+                  val cb = object : BluetoothGattCallback() {
+                      override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                          when (newState) {
+                              BluetoothProfile.STATE_CONNECTED -> g.requestMtu(247)
+                              BluetoothProfile.STATE_DISCONNECTED -> {
+                                  onStatus("已斷線")
+                                  if (!connected.isCompleted) connected.complete(false)
+                              }
+                          }
+                      }
+
+                      override fun onMtuChanged(g: BluetoothGatt, m: Int, status: Int) {
+                          mtu = m
+                          g.discoverServices()
+                      }
+
+                      override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                          val svc = g.getService(NUS_SERVICE)
+                          rxChar = svc?.getCharacteristic(NUS_RX)
+                          txChar = svc?.getCharacteristic(NUS_TX)
+                          val tx = txChar
+                          if (tx != null) {
+                              g.setCharacteristicNotification(tx, true)
+                              val cccd = tx.getDescriptor(CCCD)
+                              if (cccd != null) {
+                                  @Suppress("DEPRECATION")
+                                  cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                                  g.writeDescriptor(cccd)
+                              }
+                          }
+                          if (!connected.isCompleted) connected.complete(rxChar != null && txChar != null)
+                      }
+
+                      @Suppress("DEPRECATION")
+                      override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                          val value = characteristic.value ?: return
+                          for (f in parser.feed(value)) {
+                              pending?.let { if (!it.isCompleted) it.complete(f) }
+                          }
+                      }
+                  }
+                  gatt = device.connectGatt(context, false, cb)
+                  val ok = connected.await()
+                  if (ok) onStatus("已連線")
+                  return ok
+              }
+
+              @SuppressLint("MissingPermission")
+              @Suppress("DEPRECATION")
+              suspend fun send(cmd: Int, data: ByteArray = ByteArray(0), timeoutMs: Long = 5000): ChamFrame? =
+                  reqMutex.withLock {
+                      val g = gatt ?: return@withLock null
+                      val rc = rxChar ?: return@withLock null
+                      val frame = FrameCodec.encode(cmd, data)
+                      val deferred = CompletableDeferred<ChamFrame>()
+                      pending = deferred
+                      rc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                      val chunkSize = (mtu - 3).coerceAtLeast(20)
+                      var offset = 0
+                      while (offset < frame.size) {
+                          val end = (offset + chunkSize).coerceAtMost(frame.size)
+                          rc.value = frame.copyOfRange(offset, end)
+                          g.writeCharacteristic(rc)
+                          offset = end
+                          delay(15)
+                      }
+                      val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
+                      pending = null
+                      result
+                  }
+
+              @SuppressLint("MissingPermission")
+              fun disconnect() {
+                  gatt?.disconnect()
+                  gatt?.close()
+                  gatt = null
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/chameleonlite/MainActivity.kt <<'EOF'
+          package com.example.chameleonlite
+
+          import android.Manifest
+          import android.bluetooth.BluetoothManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.lifecycle.lifecycleScope
+          import kotlinx.coroutines.launch
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var client: ChameleonBleClient
+              private lateinit var status: TextView
+              private lateinit var info: TextView
+              private lateinit var slotsBox: LinearLayout
+              private lateinit var scanResult: TextView
+
+              private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+                  if (grants.values.all { it }) connectFlow() else status.text = "缺少藍牙權限"
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  client = ChameleonBleClient(applicationContext)
+                  client.onStatus = { msg -> runOnUiThread { status.text = msg } }
+
+                  status = TextView(this).apply { textSize = 16f; text = "尚未連線" }
+                  info = TextView(this).apply { textSize = 14f }
+                  scanResult = TextView(this).apply { textSize = 14f }
+                  slotsBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+                  val connectBtn = Button(this).apply { text = "掃描並連線 Chameleon"; setOnClickListener { requestPermsAndConnect() } }
+                  val modeBtn = Button(this).apply { text = "切換讀卡/模擬模式"; setOnClickListener { toggleMode() } }
+                  val scanBtn = Button(this).apply { text = "掃描卡片 (HF14A/EM410x)"; setOnClickListener { doScan() } }
+                  val readBtn = Button(this).apply { text = "讀取區塊（需已知金鑰）"; setOnClickListener { readBlockDialog() } }
+                  val writeBtn = Button(this).apply { text = "寫入區塊（需已知金鑰）"; setOnClickListener { writeBlockDialog() } }
+                  val tryKeysBtn = Button(this).apply { text = "嘗試常見預設金鑰（0-15 區）"; setOnClickListener { tryDefaultKeys() } }
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(32, 48, 32, 32)
+                      addView(status)
+                      addView(connectBtn)
+                      addView(info)
+                      addView(TextView(context).apply { text = "插槽 (slot) 1-8：" })
+                      addView(slotsBox)
+                      addView(modeBtn)
+                      addView(scanBtn)
+                      addView(readBtn)
+                      addView(writeBtn)
+                      addView(tryKeysBtn)
+                      addView(scanResult)
+                  }
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun requestPermsAndConnect() {
+                  val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+                  } else {
+                      arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                  }
+                  permLauncher.launch(perms)
+              }
+
+              private fun connectFlow() {
+                  val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                  if (adapter == null || !adapter.isEnabled) { status.text = "請先開啟手機藍牙"; return }
+                  lifecycleScope.launch {
+                      if (client.scanAndConnect()) loadDeviceInfo()
+                  }
+              }
+
+              private suspend fun loadDeviceInfo() {
+                  val ver = client.send(Cmd.GET_APP_VERSION)
+                  val git = client.send(Cmd.GET_GIT_VERSION)
+                  val model = client.send(Cmd.GET_DEVICE_MODEL)
+                  val batt = client.send(Cmd.GET_BATTERY_INFO_EX)
+                  val activeSlot = client.send(Cmd.GET_ACTIVE_SLOT)
+                  val slotInfo = client.send(Cmd.GET_SLOT_INFO)
+                  val enabled = client.send(Cmd.GET_ENABLED_SLOTS)
+
+                  val sb = StringBuilder()
+                  ver?.let { if (it.data.size >= 2) sb.append("韌體版本: ${it.data[0]}.${it.data[1]}\n") }
+                  git?.let { sb.append("Git: ${String(it.data, Charsets.UTF_8)}\n") }
+                  model?.let { if (it.data.isNotEmpty()) sb.append("機型: ${if (it.data[0].toInt() == 0) "Ultra" else "Lite"}\n") }
+                  batt?.let {
+                      if (it.data.size >= 3) {
+                          val mv = ((it.data[0].toInt() and 0xFF) shl 8) or (it.data[1].toInt() and 0xFF)
+                          sb.append("電量: ${it.data[2].toInt() and 0xFF}% (${mv}mV)\n")
+                      }
+                  }
+                  info.text = sb.toString()
+
+                  slotsBox.removeAllViews()
+                  val active = activeSlot?.data?.getOrNull(0)?.toInt() ?: -1
+                  val enabledData = enabled?.data
+                  val typeData = slotInfo?.data
+                  for (i in 0 until 8) {
+                      val hfType = typeData?.let { d -> if (d.size >= i * 4 + 2) ((d[i * 4].toInt() and 0xFF) shl 8) or (d[i * 4 + 1].toInt() and 0xFF) else 0 } ?: 0
+                      val lfType = typeData?.let { d -> if (d.size >= i * 4 + 4) ((d[i * 4 + 2].toInt() and 0xFF) shl 8) or (d[i * 4 + 3].toInt() and 0xFF) else 0 } ?: 0
+                      val b = Button(this@MainActivity).apply {
+                          text = "${i + 1}" + if (i == active) "★" else ""
+                          textSize = 10f
+                          setOnClickListener {
+                              lifecycleScope.launch {
+                                  client.send(Cmd.SET_ACTIVE_SLOT, byteArrayOf(i.toByte()))
+                                  loadDeviceInfo()
+                              }
+                          }
+                      }
+                      slotsBox.addView(b)
+                      // hfType/lfType are the raw tag_specific_type_t codes; shown only via future tooltip if needed.
+                      if (hfType == 0 && lfType == 0) { /* empty slot, nothing extra to show */ }
+                  }
+              }
+
+              private fun toggleMode() {
+                  lifecycleScope.launch {
+                      val cur = client.send(Cmd.GET_DEVICE_MODE)?.data?.getOrNull(0)?.toInt() ?: 0
+                      val next = if (cur == 0) 1 else 0
+                      client.send(Cmd.CHANGE_DEVICE_MODE, byteArrayOf(next.toByte()))
+                      status.text = if (next == 1) "目前：讀卡模式" else "目前：模擬模式"
+                  }
+              }
+
+              private fun doScan() {
+                  lifecycleScope.launch {
+                      client.send(Cmd.CHANGE_DEVICE_MODE, byteArrayOf(1))
+                      val hf = client.send(Cmd.HF14A_SCAN)
+                      val em = client.send(Cmd.EM410X_SCAN)
+                      val sb = StringBuilder()
+                      if (hf != null && hf.data.isNotEmpty()) {
+                          val uidLen = hf.data[0].toInt() and 0xFF
+                          if (hf.data.size >= 1 + uidLen) {
+                              val uid = hf.data.copyOfRange(1, 1 + uidLen).joinToString("") { "%02X".format(it) }
+                              sb.append("HF UID: $uid\n")
+                          }
+                      } else sb.append("HF: 未偵測到標籤\n")
+                      if (em != null && em.data.size == 5) {
+                          sb.append("LF EM410x ID: ${em.data.joinToString("") { "%02X".format(it) }}\n")
+                      }
+                      scanResult.text = sb.toString()
+                  }
+              }
+
+              private fun readBlockDialog() {
+                  val input = EditText(this).apply { hint = "區塊號 (0-63)"; inputType = InputType.TYPE_CLASS_NUMBER }
+                  val keyInput = EditText(this).apply { hint = "金鑰 12 hex（預設 FFFFFFFFFFFF）" }
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(input); addView(keyInput) }
+                  AlertDialog.Builder(this).setTitle("讀取區塊").setView(box)
+                      .setPositiveButton("讀取") { _, _ ->
+                          val block = input.text.toString().toIntOrNull() ?: 0
+                          val keyHex = keyInput.text.toString().ifBlank { "FFFFFFFFFFFF" }
+                          lifecycleScope.launch {
+                              val key = hexToBytes(keyHex)
+                              if (key.size != 6) { scanResult.text = "金鑰必須是 6 bytes (12 hex)"; return@launch }
+                              val cmd = byteArrayOf(0x60.toByte(), block.toByte()) + key
+                              val resp = client.send(Cmd.MF1_READ_ONE_BLOCK, cmd)
+                              scanResult.text = if (resp != null && resp.data.size == 16)
+                                  "區塊 $block: " + resp.data.joinToString("") { "%02X".format(it) }
+                              else "讀取失敗（金鑰錯誤、區塊錯誤或附近無標籤）"
+                          }
+                      }.setNegativeButton("取消", null).show()
+              }
+
+              private fun writeBlockDialog() {
+                  val input = EditText(this).apply { hint = "區塊號 (0-63)"; inputType = InputType.TYPE_CLASS_NUMBER }
+                  val keyInput = EditText(this).apply { hint = "金鑰 12 hex（預設 FFFFFFFFFFFF）" }
+                  val dataInput = EditText(this).apply { hint = "16 bytes 資料 (32 hex 字元)" }
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(input); addView(keyInput); addView(dataInput) }
+                  AlertDialog.Builder(this).setTitle("寫入區塊").setView(box)
+                      .setPositiveButton("寫入") { _, _ ->
+                          val block = input.text.toString().toIntOrNull() ?: 0
+                          val keyHex = keyInput.text.toString().ifBlank { "FFFFFFFFFFFF" }
+                          val dataHex = dataInput.text.toString()
+                          lifecycleScope.launch {
+                              val key = hexToBytes(keyHex)
+                              val data = hexToBytes(dataHex)
+                              if (key.size != 6) { scanResult.text = "金鑰必須是 6 bytes (12 hex)"; return@launch }
+                              if (data.size != 16) { scanResult.text = "資料必須是 16 bytes (32 hex)"; return@launch }
+                              val cmd = byteArrayOf(0x60.toByte(), block.toByte()) + key + data
+                              val resp = client.send(Cmd.MF1_WRITE_ONE_BLOCK, cmd)
+                              scanResult.text = if (resp != null) "寫入完成 ✅" else "寫入失敗"
+                          }
+                      }.setNegativeButton("取消", null).show()
+              }
+
+              // Well-known MIFARE Classic default/transport keys (public, documented by NXP and
+              // used for years by every reader/auditing tool to spot cards still on factory keys).
+              private val defaultKeys = listOf(
+                  "FFFFFFFFFFFF", "000000000000", "A0A1A2A3A4A5", "D3F7D3F7D3F7",
+                  "A0B0C0D0E0F0", "B0B1B2B3B4B5", "4D3A99C351DD", "1A982C7E459A", "AABBCCDDEEFF"
+              )
+
+              private fun tryDefaultKeys() {
+                  lifecycleScope.launch {
+                      val mask = buildMask((0..15).toSet())
+                      val keys = defaultKeys.flatMap { hexToBytes(it).toList() }.toByteArray()
+                      val resp = client.send(Cmd.MF1_CHECK_KEYS_OF_SECTORS, mask + keys, timeoutMs = 15000)
+                      if (resp == null) { scanResult.text = "檢測失敗或逾時"; return@launch }
+                      scanResult.text = decodeFoundKeys(resp.data)
+                  }
+              }
+
+              private fun decodeFoundKeys(data: ByteArray): String {
+                  if (data.size < 10) return "回傳資料不足"
+                  val sb = StringBuilder("找到的金鑰：\n")
+                  var any = false
+                  for (sector in 0..15) {
+                      for (half in 0..1) { // 0 = key A, 1 = key B
+                          val bitIndex = sector * 2 + half
+                          val byteIndex = bitIndex / 8
+                          val bitInByte = 7 - (bitIndex % 8)
+                          val found = (data[byteIndex].toInt() shr bitInByte) and 1 == 1
+                          if (found) {
+                              val keyOffset = 10 + sector * 12 + half * 6
+                              if (keyOffset + 6 <= data.size) {
+                                  val key = data.copyOfRange(keyOffset, keyOffset + 6).joinToString("") { "%02X".format(it) }
+                                  sb.append("  Sector $sector Key${if (half == 0) "A" else "B"}: $key\n")
+                                  any = true
+                              }
+                          }
+                      }
+                  }
+                  if (!any) sb.append("  （沒有符合常見金鑰的區塊）")
+                  return sb.toString()
+              }
+
+              private fun buildMask(sectorsToCheck: Set<Int>): ByteArray {
+                  val bits = BooleanArray(80) { true } // default: skip
+                  for (s in sectorsToCheck) if (s in 0..39) { bits[2 * s] = false; bits[2 * s + 1] = false }
+                  val bytes = ByteArray(10)
+                  for (i in bits.indices) if (bits[i]) {
+                      val byteIndex = i / 8
+                      val bitInByte = 7 - (i % 8)
+                      bytes[byteIndex] = (bytes[byteIndex].toInt() or (1 shl bitInByte)).toByte()
+                  }
+                  return bytes
+              }
+
+              private fun hexToBytes(hex: String): ByteArray {
+                  val clean = hex.trim().replace(" ", "")
+                  if (clean.length % 2 != 0) return ByteArray(0)
+                  return ByteArray(clean.length / 2) { i ->
+                      clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                  }
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  client.disconnect()
+              }
+          }
+          EOF
+
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk chameleon-lite.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chameleon-lite-apk
+          path: chameleon-lite.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" chameleon-lite.apk \
+            --target "$GITHUB_SHA" \
+            --title "Chameleon Lite #${{ github.run_number }}" \
+            --notes "Debug APK，下載後直接安裝即可。"
