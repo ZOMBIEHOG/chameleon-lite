@@ -130,6 +130,7 @@ jobs:
               const val CHANGE_DEVICE_MODE = 1001
               const val GET_DEVICE_MODE = 1002
               const val SET_ACTIVE_SLOT = 1003
+              const val SLOT_DATA_CONFIG_SAVE = 1009 // "hw slot store" - persists emu memory + anti-coll to flash
               const val GET_DEVICE_CHIP_ID = 1011
               const val GET_GIT_VERSION = 1017
               const val GET_ACTIVE_SLOT = 1018
@@ -145,6 +146,7 @@ jobs:
 
               const val EM410X_SCAN = 3000
 
+              const val HF14A_SET_ANTI_COLL_DATA = 4001 // same uidlen|uid|atqa|sak|atslen|ats layout as HF14A_SCAN's response
               const val MF1_READ_EMU_BLOCK_DATA = 4008
               const val MF1_WRITE_EMU_BLOCK_DATA = 4000
           }
@@ -395,6 +397,7 @@ jobs:
                   val readBtn = Button(this).apply { text = "讀取區塊（需已知金鑰）"; setOnClickListener { readBlockDialog() } }
                   val writeBtn = Button(this).apply { text = "寫入區塊（需已知金鑰）"; setOnClickListener { writeBlockDialog() } }
                   val tryKeysBtn = Button(this).apply { text = "嘗試常見預設金鑰（0-15 區）"; setOnClickListener { tryDefaultKeys() } }
+                  val cloneBtn = Button(this).apply { text = "複製整張卡到目前卡槽（MIFARE 1K）"; setOnClickListener { cloneCardDialog() } }
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -409,6 +412,7 @@ jobs:
                       addView(readBtn)
                       addView(writeBtn)
                       addView(tryKeysBtn)
+                      addView(cloneBtn)
                       addView(scanResult)
                   }
                   setContentView(ScrollView(this).apply { addView(root) })
@@ -585,6 +589,68 @@ jobs:
                   }
                   if (!any) sb.append("  （沒有符合常見金鑰的區塊）")
                   return sb.toString()
+              }
+
+              // Dumps a 1K card (64 blocks) with ONE shared key, patches the key back into each
+              // trailer (Key A always reads back as zero on real hardware, so it must be re-inserted
+              // from what we authenticated with), writes the dump into the ACTIVE slot's emulator
+              // memory, and copies the UID/ATQA/SAK so the slot answers readers with the same identity.
+              // Prerequisite: the active slot must already be set to "MIFARE Classic 1K" via the
+              // official Chameleon app/CLI at least once — this app never changes a slot's tag type.
+              private fun cloneCardDialog() {
+                  val keyInput = EditText(this).apply { hint = "金鑰 12 hex（預設 FFFFFFFFFFFF，整張卡用同一把）" }
+                  val typeInput = EditText(this).apply { hint = "金鑰類型：A 或 B（預設 A）" }
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(keyInput); addView(typeInput) }
+                  AlertDialog.Builder(this)
+                      .setTitle("複製整張卡到目前卡槽")
+                      .setMessage("僅支援整張卡共用同一把金鑰的情況。卡槽必須事先用官方 App/CLI 設成 MIFARE Classic 1K。")
+                      .setView(box)
+                      .setPositiveButton("開始複製") { _, _ ->
+                          val keyHex = keyInput.text.toString().ifBlank { "FFFFFFFFFFFF" }
+                          val keyType = if (typeInput.text.toString().trim().uppercase() == "B") 0x61 else 0x60
+                          lifecycleScope.launch { cloneCard(keyHex, keyType) }
+                      }.setNegativeButton("取消", null).show()
+              }
+
+              private suspend fun cloneCard(keyHex: String, keyType: Int) {
+                  val key = hexToBytes(keyHex)
+                  if (key.size != 6) { scanResult.text = "金鑰必須是 6 bytes (12 hex)"; return }
+
+                  client.send(Cmd.CHANGE_DEVICE_MODE, byteArrayOf(1))
+                  val hf = client.send(Cmd.HF14A_SCAN)
+                  if (hf == null || hf.data.isEmpty()) { scanResult.text = "附近沒有偵測到卡片"; return }
+                  val antiColl = hf.data // same uidlen|uid|atqa|sak|atslen|ats layout HF14A_SET_ANTI_COLL_DATA expects
+
+                  val dump = ByteArray(64 * 16)
+                  for (block in 0 until 64) {
+                      scanResult.text = "讀取中… 區塊 ${block + 1}/64"
+                      val cmd = byteArrayOf(keyType.toByte(), block.toByte()) + key
+                      val resp = client.send(Cmd.MF1_READ_ONE_BLOCK, cmd)
+                      if (resp == null || resp.data.size != 16) {
+                          scanResult.text = "區塊 $block 讀取失敗，已中止（這把金鑰可能不適用該磁區）"
+                          return
+                      }
+                      val blockData = resp.data.copyOf()
+                      if (block % 4 == 3) { // sector trailer: patch the key we actually authenticated with
+                          if (keyType == 0x60) for (i in 0..5) blockData[i] = key[i]
+                          else for (i in 10..15) blockData[i] = key[i]
+                      }
+                      System.arraycopy(blockData, 0, dump, block * 16, 16)
+                  }
+
+                  var start = 0
+                  while (start < 64) {
+                      val count = minOf(31, 64 - start) // MF1_WRITE_EMU_BLOCK_DATA caps at 31 blocks/call
+                      val chunk = byteArrayOf(start.toByte()) + dump.copyOfRange(start * 16, (start + count) * 16)
+                      val resp = client.send(Cmd.MF1_WRITE_EMU_BLOCK_DATA, chunk, timeoutMs = 8000)
+                      if (resp == null) { scanResult.text = "寫入模擬記憶體失敗（區塊 $start 起）"; return }
+                      start += count
+                  }
+
+                  client.send(Cmd.HF14A_SET_ANTI_COLL_DATA, antiColl)
+                  client.send(Cmd.SLOT_DATA_CONFIG_SAVE)
+                  client.send(Cmd.CHANGE_DEVICE_MODE, byteArrayOf(0))
+                  scanResult.text = "複製完成 ✅ 已寫入目前卡槽並存檔，現在應該能模擬這張卡了"
               }
 
               private fun buildMask(sectorsToCheck: Set<Int>): ByteArray {
